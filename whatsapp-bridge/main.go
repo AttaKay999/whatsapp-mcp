@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"net/url"
@@ -26,6 +28,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -682,6 +685,24 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(context.Background(),downloader)
+	if isExpiredMediaError(err) {
+		// The stored link no longer works: ask the phone to re-upload the file.
+		fmt.Printf("Media link for %s expired (%v), requesting re-upload from phone...\n", messageID, err)
+		var newPath string
+		newPath, err = requestMediaReupload(client, messageStore, messageID, chatJID, mediaKey)
+		if err == nil {
+			downloader.URL = ""
+			downloader.DirectPath = newPath
+			mediaData, err = client.Download(context.Background(), downloader)
+			if err == nil {
+				// Save the fresh link so the next download works straight away.
+				if _, dbErr := messageStore.db.Exec("UPDATE messages SET url = ? WHERE id = ? AND chat_jid = ?",
+					"https://mmg.whatsapp.net"+newPath, messageID, chatJID); dbErr != nil {
+					fmt.Printf("Warning: failed to save new media link for %s: %v\n", messageID, dbErr)
+				}
+			}
+		}
+	}
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -693,6 +714,130 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
 	return true, mediaType, filename, absPath, nil
+}
+
+func isExpiredMediaError(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+}
+
+// Pending media re-upload requests, keyed by message ID.
+var (
+	mediaRetryMu      sync.Mutex
+	mediaRetryWaiters = map[string]chan *events.MediaRetry{}
+)
+
+// deliverMediaRetry hands the phone's reply to the download that is waiting for it.
+func deliverMediaRetry(evt *events.MediaRetry) {
+	mediaRetryMu.Lock()
+	defer mediaRetryMu.Unlock()
+	if ch, ok := mediaRetryWaiters[evt.MessageID]; ok {
+		select {
+		case ch <- evt:
+		default:
+		}
+	}
+}
+
+// participantCandidates returns the possible full JIDs of a group message sender.
+// The database often keeps only the part before "@", which may be a phone number or a LID.
+func participantCandidates(client *whatsmeow.Client, sender string) []types.JID {
+	if strings.Contains(sender, "@") {
+		if jid, err := types.ParseJID(sender); err == nil {
+			return []types.JID{jid.ToNonAD()}
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	pn := types.NewJID(sender, types.DefaultUserServer)
+	lid := types.NewJID(sender, types.HiddenUserServer)
+	if match, err := client.Store.LIDs.GetPNForLID(ctx, lid); err == nil && !match.IsEmpty() {
+		return []types.JID{lid, match.ToNonAD()}
+	}
+	if match, err := client.Store.LIDs.GetLIDForPN(ctx, pn); err == nil && !match.IsEmpty() {
+		return []types.JID{pn, match.ToNonAD()}
+	}
+	return []types.JID{lid, pn}
+}
+
+// requestMediaReupload asks the phone to upload a file again and returns its new direct path.
+func requestMediaReupload(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string, mediaKey []byte) (string, error) {
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return "", fmt.Errorf("invalid chat JID: %v", err)
+	}
+
+	var sender string
+	var isFromMe bool
+	if err := messageStore.db.QueryRow(
+		"SELECT sender, is_from_me FROM messages WHERE id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&sender, &isFromMe); err != nil {
+		return "", fmt.Errorf("failed to look up message sender: %v", err)
+	}
+
+	isGroup := chat.Server == types.GroupServer
+	participants := []types.JID{chat}
+	if isGroup {
+		if sender == "" || sender == chat.User {
+			return "", fmt.Errorf("link expired and the original sender was not saved, so a re-upload cannot be requested")
+		}
+		participants = participantCandidates(client, sender)
+		if len(participants) == 0 {
+			return "", fmt.Errorf("link expired and the sender %q is not a valid JID", sender)
+		}
+	}
+
+	ch := make(chan *events.MediaRetry, 1)
+	mediaRetryMu.Lock()
+	if _, busy := mediaRetryWaiters[messageID]; busy {
+		mediaRetryMu.Unlock()
+		return "", fmt.Errorf("a re-upload of this file is already in progress, try again shortly")
+	}
+	mediaRetryWaiters[messageID] = ch
+	mediaRetryMu.Unlock()
+	defer func() {
+		mediaRetryMu.Lock()
+		delete(mediaRetryWaiters, messageID)
+		mediaRetryMu.Unlock()
+	}()
+
+	lastErr := fmt.Errorf("the phone did not reply; make sure it is online with WhatsApp open, then try again")
+	for _, participant := range participants {
+		info := &types.MessageInfo{
+			ID: messageID,
+			MessageSource: types.MessageSource{
+				Chat:     chat,
+				Sender:   participant,
+				IsFromMe: isFromMe,
+				IsGroup:  isGroup,
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := client.SendMediaRetryReceipt(ctx, info, mediaKey)
+		cancel()
+		if err != nil {
+			return "", fmt.Errorf("failed to request re-upload: %v", err)
+		}
+
+		select {
+		case evt := <-ch:
+			notif, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
+			if err != nil {
+				lastErr = fmt.Errorf("phone could not re-upload the file: %w", err)
+				continue
+			}
+			if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS || notif.GetDirectPath() == "" {
+				lastErr = fmt.Errorf("phone could not re-upload the file (%s); it may no longer be on the phone", notif.GetResult())
+				continue
+			}
+			return notif.GetDirectPath(), nil
+		case <-time.After(20 * time.Second):
+		}
+	}
+	return "", lastErr
 }
 
 // Extract direct path from a WhatsApp media URL
@@ -940,6 +1085,9 @@ func main() {
 		case *events.HistorySync:
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
+
+		case *events.MediaRetry:
+			deliverMediaRetry(v)
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
