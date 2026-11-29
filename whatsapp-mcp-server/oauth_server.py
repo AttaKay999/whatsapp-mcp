@@ -25,10 +25,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-STORE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
+STORE_DIR = os.environ.get("OAUTH_STORE_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
 DB_PATH = os.path.join(STORE_DIR, "oauth.db")
 CODE_TTL = 10 * 60
-ACCESS_TTL = 24 * 3600
+ACCESS_TTL = int(os.environ.get("OAUTH_ACCESS_TTL", 90 * 24 * 3600))  # long-lived: scheduled runs (e.g. Gemini) may not refresh
 REFRESH_TTL = 90 * 24 * 3600
 LOGIN_LIMIT = 5
 LOGIN_WINDOW = 10 * 60
@@ -97,6 +97,7 @@ class OAuth:
         self.static_client_secret = static_client_secret
         self._fails: Dict[str, List[float]] = {}
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+        _log(f"token store: {os.path.abspath(db_path)}")
         with self._conn() as c:
             c.executescript(
                 """
@@ -380,8 +381,15 @@ button{{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:600;b
         if not token:
             return False
         with self._conn() as c:
-            row = c.execute("SELECT expires_at FROM tokens WHERE token_hash=? AND kind='access'", (_hash(token),)).fetchone()
-        return bool(row and row["expires_at"] > time.time())
+            row = c.execute("SELECT expires_at FROM tokens WHERE token_hash=? AND kind='access'",
+                            (_hash(token),)).fetchone()
+        if not row:
+            _log("bearer token rejected: unknown (DB wiped on redeploy, or token revoked)")
+            return False
+        if row["expires_at"] <= time.time():
+            _log("bearer token rejected: expired")
+            return False
+        return True
 
     def build_app(self) -> Starlette:
         wk = ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
@@ -413,9 +421,10 @@ class AuthLayer:
         self.oauth_app = oauth.build_app() if oauth else None
 
     def _allowed(self, auth_header: str) -> bool:
-        if not auth_header.startswith("Bearer "):
+        scheme, _, token = auth_header.strip().partition(" ")
+        if scheme.lower() != "bearer":
             return False
-        token = auth_header[7:].strip()
+        token = token.strip()
         if self.static_token and hmac.compare_digest(token.encode(), self.static_token):
             return True
         return bool(self.oauth and self.oauth.verify_access(token))
