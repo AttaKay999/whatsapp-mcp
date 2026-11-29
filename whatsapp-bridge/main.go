@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -1177,6 +1178,9 @@ func main() {
 	// Start REST API server
 	startRESTServer(client, messageStore, 8080)
 
+	// Notify self that the server is up (fires on every deploy/restart)
+	go notifyServerRunning(client)
+
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
@@ -1614,4 +1618,42 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+// notifyServerRunning waits for the MCP server (port 8000), then messages your own chat.
+func notifyServerRunning(client *whatsmeow.Client) {
+	mcpUp := false
+	for i := 0; i < 60; i++ {
+		conn, err := net.DialTimeout("tcp", "localhost:8000", time.Second)
+		if err == nil {
+			conn.Close()
+			mcpUp = true
+			break
+		}
+		time.Sleep(time.Second)
+	}
+
+	if client.Store.ID == nil {
+		fmt.Println("Cannot send startup notice: not logged in")
+		return
+	}
+	self := client.Store.ID.ToNonAD()
+
+	status := "✅ Server is running"
+	if !mcpUp {
+		status = "⚠️ Bridge is running, but MCP server (port 8000) did not respond within 60s"
+	}
+	msg := fmt.Sprintf("%s\n🕒 %s", status, time.Now().UTC().Format("2006-01-02 15:04 UTC"))
+	if sha := os.Getenv("GIT_COMMIT"); sha != "" {
+		msg += "\n🔖 Commit: " + sha
+	}
+
+	_, err := client.SendMessage(context.Background(), self, &waProto.Message{
+		Conversation: proto.String(msg),
+	})
+	if err != nil {
+		fmt.Printf("Failed to send startup notice: %v\n", err)
+	} else {
+		fmt.Println("Startup notice sent to self")
+	}
 }
