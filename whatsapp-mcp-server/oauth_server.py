@@ -96,6 +96,9 @@ class OAuth:
         self.static_client_id = static_client_id
         self.static_client_secret = static_client_secret
         self._fails: Dict[str, List[float]] = {}
+        # Tokens are HMAC-signed with a key derived from OAUTH_PASSWORD, so they stay valid
+        # even if oauth.db is wiped by a redeploy (the main cause of scheduled-run 401s).
+        self._sign_key = hashlib.sha256(b"whatsapp-mcp-oauth-sign:" + password.encode()).digest()
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         _log(f"token store: {os.path.abspath(db_path)}")
         with self._conn() as c:
@@ -317,8 +320,31 @@ button{{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:600;b
         return RedirectResponse(redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(q), status_code=302)
 
     # ---------- token ----------
+    def _sign(self, kind: str, client_id: str, ttl: int) -> str:
+        cid = base64.urlsafe_b64encode(client_id.encode()).decode().rstrip("=")
+        body = f"wm1.{kind}.{cid}.{int(time.time() + ttl)}.{secrets.token_urlsafe(9)}"
+        sig = base64.urlsafe_b64encode(hmac.new(self._sign_key, body.encode(), hashlib.sha256).digest()).decode().rstrip("=")
+        return f"{body}.{sig}"
+
+    def _unsign(self, token: str, kind: str) -> Optional[str]:
+        """Return the client_id of a valid, unexpired signed token of this kind, else None."""
+        parts = token.split(".")
+        if len(parts) != 6 or parts[0] != "wm1" or parts[1] != kind:
+            return None
+        body = ".".join(parts[:5])
+        want = base64.urlsafe_b64encode(hmac.new(self._sign_key, body.encode(), hashlib.sha256).digest()).decode().rstrip("=")
+        if not hmac.compare_digest(want, parts[5]):
+            return None
+        try:
+            if int(parts[3]) <= time.time():
+                return None
+            return base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4)).decode()
+        except Exception:
+            return None
+
     def _issue(self, c: sqlite3.Connection, client_id: str) -> Dict[str, Any]:
-        access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        access = self._sign("access", client_id, ACCESS_TTL)
+        refresh = self._sign("refresh", client_id, REFRESH_TTL)
         now = time.time()
         c.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
         c.execute("INSERT INTO tokens VALUES (?,?,?,?,?)", (_hash(access), "access", client_id, "mcp", now + ACCESS_TTL))
@@ -341,6 +367,12 @@ button{{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:600;b
             except Exception:
                 return _oauth_error("invalid_client", "Bad basic auth header", 401)
         client = self._client(client_id)
+        signed_rt_client = (self._unsign(f.get("refresh_token", ""), "refresh")
+                            if f.get("grant_type") == "refresh_token" else None)
+        if not client and signed_rt_client and signed_rt_client == client_id:
+            # client registration lost (DB wiped) but the refresh token is genuinely ours
+            _log(f"refresh for unknown client {client_id!r} accepted via signed token")
+            client = {"client_id": client_id}
         if not client:
             return _oauth_error("invalid_client", "Unknown client", 401)
         if client.get("secret_hash") and not hmac.compare_digest(_hash(client_secret), client["secret_hash"]):
@@ -364,13 +396,18 @@ button{{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:600;b
             rt = f.get("refresh_token", "")
             with self._conn() as c:
                 row = c.execute("SELECT * FROM tokens WHERE token_hash=? AND kind='refresh'", (_hash(rt),)).fetchone()
-                if not row or row["expires_at"] < time.time() or row["client_id"] != client["client_id"]:
+                signed_ok = self._unsign(rt, "refresh") == client["client_id"]
+                db_ok = bool(row and row["expires_at"] >= time.time() and row["client_id"] == client["client_id"])
+                if not (signed_ok or db_ok):
                     return _oauth_error("invalid_grant", "Invalid or expired refresh token")
+                if not row:
+                    c.execute("INSERT INTO tokens VALUES (?,?,?,?,?)",
+                              (_hash(rt), "refresh", client["client_id"], "mcp", time.time() + REFRESH_TTL))
                 # Google expects a stable refresh token: keep it, extend its life, issue a new access token
                 now = time.time()
                 c.execute("UPDATE tokens SET expires_at=? WHERE token_hash=?", (now + REFRESH_TTL, _hash(rt)))
                 c.execute("DELETE FROM tokens WHERE expires_at < ?", (now,))
-                access = secrets.token_urlsafe(32)
+                access = self._sign("access", client["client_id"], ACCESS_TTL)
                 c.execute("INSERT INTO tokens VALUES (?,?,?,?,?)",
                           (_hash(access), "access", client["client_id"], "mcp", now + ACCESS_TTL))
                 return _json({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL,
@@ -380,6 +417,8 @@ button{{margin-top:14px;width:100%;padding:12px;font-size:16px;font-weight:600;b
     def verify_access(self, token: str) -> bool:
         if not token:
             return False
+        if self._unsign(token, "access") is not None:
+            return True
         with self._conn() as c:
             row = c.execute("SELECT expires_at FROM tokens WHERE token_hash=? AND kind='access'",
                             (_hash(token),)).fetchone()
