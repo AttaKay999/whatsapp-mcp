@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -439,6 +440,29 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 // Incoming media is downloaded right away (WhatsApp media links expire).
 const maxAutoDownloadBytes = 10 * 1024 * 1024
 
+// Photos and documents in important chats are kept, so allow bigger documents there.
+const maxImportantDownloadBytes = 50 * 1024 * 1024
+
+// isImportantChat reads the list managed by the MCP server (set_important_chats).
+func isImportantChat(chatJID string) bool {
+	data, err := os.ReadFile("store/important_chats.json")
+	if err != nil {
+		return false
+	}
+	var list struct {
+		Chats []string `json:"chats"`
+	}
+	if json.Unmarshal(data, &list) != nil {
+		return false
+	}
+	for _, c := range list.Chats {
+		if c == chatJID {
+			return true
+		}
+	}
+	return false
+}
+
 var mediaSem = make(chan struct{}, 2)
 
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
@@ -505,7 +529,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// They can still be downloaded on request.
 	isStatusOrChannel := msg.Info.Chat == types.StatusBroadcastJID || msg.Info.Chat.Server == types.NewsletterServer
 
-	if err == nil && mediaType != "" && !msg.Info.IsFromMe && !isStatusOrChannel && fileLength > 0 && fileLength <= maxAutoDownloadBytes {
+	// Important chats: save every photo and document, including ones you send yourself.
+	keep := (mediaType == "image" || mediaType == "document") && fileLength <= maxImportantDownloadBytes && isImportantChat(chatJID)
+	usual := !msg.Info.IsFromMe && fileLength <= maxAutoDownloadBytes
+
+	if err == nil && mediaType != "" && !isStatusOrChannel && fileLength > 0 && (keep || usual) {
 		go func(id, chat string) {
 			mediaSem <- struct{}{}
 			defer func() { <-mediaSem }()
@@ -639,12 +667,30 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// The sender chooses a document's name: strip any folders, and add the message ID so
+	// two different documents with the same name never return each other's content.
+	safeName := filepath.Base(filename)
+	if mediaType == "document" {
+		safeName = filepath.Base(messageID) + "_" + safeName
+	}
+	localPath = fmt.Sprintf("%s/%s", chatDir, safeName)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
+	}
+
+	// Copies saved under the old naming are reused only if their content matches.
+	if _, err := os.Stat(localPath); err != nil && mediaType == "document" {
+		legacy := fmt.Sprintf("%s/%s", chatDir, filepath.Base(filename))
+		if data, readErr := os.ReadFile(legacy); readErr == nil {
+			if sum := sha256.Sum256(data); bytes.Equal(sum[:], fileSHA256) {
+				if renameErr := os.Rename(legacy, localPath); renameErr != nil {
+					fmt.Printf("Warning: could not rename %s: %v\n", legacy, renameErr)
+				}
+			}
+		}
 	}
 
 	// Check if file already exists

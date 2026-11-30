@@ -304,6 +304,38 @@ def forward_media(message_id: str, chat_jid: str, recipient: str, caption: str =
     return {"success": success, "stage": "send", "message": message, "caption_sent": caption}
 
 @mcp.tool()
+def list_important_chats() -> Dict[str, Any]:
+    """List the chats whose photos and documents are kept on the server."""
+    chats = scheduler.load_important()
+    return {"configured": chats is not None, "chat_jids": sorted(chats or [])}
+
+@mcp.tool()
+def set_important_chats(chat_jids: List[str], mode: str = "add") -> Dict[str, Any]:
+    """Choose which chats keep their photos and documents (exempt from the 3-day cleanup).
+
+    They can still be removed, oldest first and after all other media, if the disk is nearly full.
+
+    Args:
+        chat_jids: Chat JIDs (find them with list_chats)
+        mode: "add", "remove" or "replace"
+    """
+    if mode not in ("add", "remove", "replace"):
+        return {"success": False, "message": "mode must be add, remove or replace"}
+    jids = {j.strip() for j in chat_jids if j.strip()}
+    bad = sorted(j for j in jids if "@" not in j)
+    if bad:
+        return {"success": False, "message": f"Not chat JIDs: {bad}"}
+    current = scheduler.load_important()
+    if current is None and mode == "remove":
+        return {"success": False, "message": "No list has been set yet"}
+    new = jids if mode == "replace" else (current or set()) - jids if mode == "remove" else (current or set()) | jids
+    try:
+        scheduler.save_important(new)
+    except OSError as e:
+        return {"success": False, "message": f"Could not save the list: {e}"}
+    return {"success": True, "chat_jids": sorted(new)}
+
+@mcp.tool()
 def bridge_status() -> Dict[str, Any]:
     """Diagnose the WhatsApp bridge: database location, row counts, and whether the bridge is reachable."""
     import os

@@ -8,8 +8,10 @@ Design goals: never lose a job, never double-send, recover from restarts.
  - Jobs that are more than 6 hours late (server was off) are marked 'missed', not sent.
  - Sends are spaced 2-6 s apart to look human and reduce the risk of WhatsApp flags.
 """
+import json
 import os
 import random
+import shutil
 import sqlite3
 import threading
 import time
@@ -22,6 +24,11 @@ POLL_SECONDS = 15
 GRACE_SECONDS = 6 * 3600
 MAX_ATTEMPTS = 3
 MEDIA_KEEP_DAYS = 3
+DISK_HIGH = 0.80   # start emergency cleanup at this fraction of the volume
+DISK_LOW = 0.70    # ...and stop once back down to this
+# Used only while no important-chat list exists yet, so nothing is lost needlessly.
+DISK_HIGH_UNCONFIGURED = 0.95
+DISK_CHECK_SECONDS = 5 * 60
 REPEATS = {"none": None, "daily": timedelta(days=1), "weekly": timedelta(days=7)}
 
 _started = False
@@ -200,25 +207,116 @@ def run_due(send_fn: Callable[[Dict[str, Any]], Tuple[bool, str]]) -> int:
     return handled
 
 
-def cleanup_media(keep_days: int = MEDIA_KEEP_DAYS) -> int:
-    """Delete downloaded media older than keep_days so the volume never fills up."""
-    removed = 0
-    cutoff = time.time() - keep_days * 86400
+def _important_path() -> str:
+    return os.path.join(STORE_DIR, "important_chats.json")
+
+
+def load_important() -> Optional[set]:
+    """Chats whose photos and documents are kept. None means not set up (or unreadable)."""
+    try:
+        with open(_important_path(), encoding="utf-8") as f:
+            chats = json.load(f)["chats"]
+        if not isinstance(chats, list):
+            return None
+        return {str(c) for c in chats}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_important(chats) -> None:
+    tmp = _important_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"chats": sorted(set(chats))}, f)
+    os.replace(tmp, _important_path())
+
+
+def _is_video_or_audio(name: str) -> bool:
+    # names the bridge generates for videos and audio; everything else is a photo or document
+    return (name.startswith("video_") and name.endswith(".mp4")) or (
+        name.startswith("audio_") and name.endswith(".ogg"))
+
+
+def _media_files() -> List[Tuple[float, int, str, str]]:
+    """(mtime, size, path, chat folder) for every downloaded file."""
+    out = []
     try:
         for entry in os.scandir(STORE_DIR):
             # Only chat folders (named after a JID) hold media. Database and login
             # files in the store root, and folders like lost+found, are never touched.
             if not entry.is_dir() or "@" not in entry.name:
                 continue
-            for f in os.scandir(entry.path):
-                try:
-                    if f.is_file() and f.stat().st_mtime < cutoff:
-                        os.remove(f.path)
-                        removed += 1
-                except OSError:
-                    pass
+            try:
+                for f in os.scandir(entry.path):
+                    if f.is_file():
+                        st = f.stat()
+                        out.append((st.st_mtime, st.st_size, f.path, entry.name))
+            except OSError:
+                pass
     except OSError:
         pass
+    return out
+
+
+def _kept(path: str, chat: str, important: set) -> bool:
+    return chat in important and not _is_video_or_audio(os.path.basename(path))
+
+
+def cleanup_media(keep_days: int = MEDIA_KEEP_DAYS) -> int:
+    """Delete downloaded media older than keep_days, except photos and documents of important chats."""
+    important = load_important()
+    if important is None:
+        return 0  # fail safe: without the list we cannot tell what must be kept
+    removed = 0
+    cutoff = time.time() - keep_days * 86400
+    for mtime, _size, path, chat in _media_files():
+        if mtime < cutoff and not _kept(path, chat, important):
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def free_space_if_full() -> int:
+    """When the volume is nearly full, delete the least valuable, oldest media first.
+
+    Order: other chats, then videos/audio of important chats, then (last resort)
+    photos and documents of important chats.
+    """
+    important = load_important()
+    usage = shutil.disk_usage(STORE_DIR)
+    used = usage.total - usage.free
+    high = DISK_HIGH if important is not None else DISK_HIGH_UNCONFIGURED
+    if used < high * usage.total:
+        return 0
+    files = _media_files()
+    keep = important or set()
+
+    def rank(item):
+        mtime, _size, path, chat = item
+        tier = 0 if chat not in keep else (2 if _kept(path, chat, keep) else 1)
+        return tier, mtime
+
+    # If deleting every file could not even get below the trigger level, the space is
+    # taken by something else: do not sacrifice important photos for nothing.
+    media_cannot_help = used - sum(f[1] for f in files) >= high * usage.total
+    to_free = used - int(DISK_LOW * usage.total)
+    removed = kept_removed = 0
+    for item in sorted(files, key=rank):
+        if to_free <= 0 or (media_cannot_help and rank(item)[0] == 2):
+            break
+        try:
+            os.remove(item[2])
+        except OSError:
+            continue
+        to_free -= item[1]
+        removed += 1
+        kept_removed += rank(item)[0] == 2
+    print(f"[scheduler] disk {used * 100 // usage.total}% full: removed {removed} file(s), "
+          f"{kept_removed} of them important photos/documents", flush=True)
+    if media_cannot_help:
+        print("[scheduler] WARNING: media is not what fills the disk; increase the volume size", flush=True)
     return removed
 
 
@@ -231,12 +329,19 @@ def start(send_fn: Callable[[Dict[str, Any]], Tuple[bool, str]]) -> None:
         _started = True
     # Free space first: init() and the jobs below may fail if the disk is full.
     print(f"[scheduler] media cleanup removed {cleanup_media()} file(s)", flush=True)
+    free_space_if_full()
+    if load_important() is None:
+        print("[scheduler] no important-chat list yet: routine media cleanup is paused", flush=True)
     init()
 
     def loop() -> None:
         last_cleanup = 0.0
+        last_disk_check = 0.0
         while True:
             try:
+                if time.time() - last_disk_check > DISK_CHECK_SECONDS:
+                    free_space_if_full()
+                    last_disk_check = time.time()
                 if time.time() - last_cleanup > 6 * 3600:
                     cleanup_media()
                     last_cleanup = time.time()
