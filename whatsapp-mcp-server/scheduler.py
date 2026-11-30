@@ -21,7 +21,7 @@ DB_PATH = os.path.join(STORE_DIR, "scheduler.db")
 POLL_SECONDS = 15
 GRACE_SECONDS = 6 * 3600
 MAX_ATTEMPTS = 3
-MEDIA_KEEP_DAYS = 14
+MEDIA_KEEP_DAYS = 3
 REPEATS = {"none": None, "daily": timedelta(days=1), "weekly": timedelta(days=7)}
 
 _started = False
@@ -206,7 +206,9 @@ def cleanup_media(keep_days: int = MEDIA_KEEP_DAYS) -> int:
     cutoff = time.time() - keep_days * 86400
     try:
         for entry in os.scandir(STORE_DIR):
-            if not entry.is_dir():
+            # Only chat folders (named after a JID) hold media. Database and login
+            # files in the store root, and folders like lost+found, are never touched.
+            if not entry.is_dir() or "@" not in entry.name:
                 continue
             for f in os.scandir(entry.path):
                 try:
@@ -227,16 +229,18 @@ def start(send_fn: Callable[[Dict[str, Any]], Tuple[bool, str]]) -> None:
         if _started:
             return
         _started = True
+    # Free space first: init() and the jobs below may fail if the disk is full.
+    print(f"[scheduler] media cleanup removed {cleanup_media()} file(s)", flush=True)
     init()
 
     def loop() -> None:
         last_cleanup = 0.0
         while True:
             try:
-                run_due(send_fn)
                 if time.time() - last_cleanup > 6 * 3600:
                     cleanup_media()
                     last_cleanup = time.time()
+                run_due(send_fn)
             except Exception as e:
                 print(f"[scheduler] error: {e}", flush=True)
             time.sleep(POLL_SECONDS)

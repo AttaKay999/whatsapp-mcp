@@ -501,7 +501,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		}
 	}
 
-	if err == nil && mediaType != "" && !msg.Info.IsFromMe && fileLength > 0 && fileLength <= maxAutoDownloadBytes {
+	// Status updates and channel posts are not auto-downloaded: they fill the disk quickly.
+	// They can still be downloaded on request.
+	isStatusOrChannel := msg.Info.Chat == types.StatusBroadcastJID || msg.Info.Chat.Server == types.NewsletterServer
+
+	if err == nil && mediaType != "" && !msg.Info.IsFromMe && !isStatusOrChannel && fileLength > 0 && fileLength <= maxAutoDownloadBytes {
 		go func(id, chat string) {
 			mediaSem <- struct{}{}
 			defer func() { <-mediaSem }()
