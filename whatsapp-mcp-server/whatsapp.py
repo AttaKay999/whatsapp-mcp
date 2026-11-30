@@ -33,6 +33,10 @@ class Chat:
     last_message: Optional[str] = None
     last_sender: Optional[str] = None
     last_is_from_me: Optional[bool] = None
+    phone_number: Optional[str] = None
+    wa_link: Optional[str] = None
+    saved_name: Optional[str] = None
+    invite_link: Optional[str] = None
 
     @property
     def is_group(self) -> bool:
@@ -41,9 +45,13 @@ class Chat:
 
 @dataclass
 class Contact:
-    phone_number: str
+    phone_number: Optional[str]
     name: Optional[str]
     jid: str
+    wa_link: Optional[str] = None
+    saved_name: Optional[str] = None
+    business_name: Optional[str] = None
+    push_name: Optional[str] = None
 
 @dataclass
 class MessageContext:
@@ -126,18 +134,141 @@ def _address_book_jids_matching(query: str) -> List[str]:
         if conn:
             conn.close()
 
-def resolve_name(jid: str, stored_name: Optional[str] = None) -> str:
-    """Best human-readable name for a JID (contact or group)."""
+_CONTACT_CACHE: dict = {}
+_CONTACT_TTL = 120
+
+def contact_info(jid: str) -> dict:
+    """Resolve a JID (incl. @lid) to {phone_number, wa_link, saved_name, business_name, push_name, name}.
+
+    Name priority: saved address-book name (full_name / first_name) > business_name > push_name.
+    phone_number is the real E.164 digits (no '+'), or None if it cannot be resolved. Never raises.
+    """
+    jid = jid or ""
+    if jid and '@' not in jid:
+        jid = f"{jid}@s.whatsapp.net"
+    hit = _CONTACT_CACHE.get(jid)
+    if hit and hit[0] > time.time():
+        return dict(hit[1])
+    info = {"phone_number": None, "wa_link": None, "saved_name": None,
+            "business_name": None, "push_name": None, "name": None}
+    if not jid or jid.endswith("@g.us"):
+        return info
+    user, server = _user_part(jid), jid.split('@', 1)[1]
+    lid = pn = None
+    if server == "s.whatsapp.net":
+        pn = user
+    elif server == "lid":
+        lid = user
+    conn = None
     try:
-        if stored_name and not _is_placeholder(stored_name, jid):
-            return stored_name
+        conn = _open_address_book()
+        if conn is not None:
+            cur = conn.cursor()
+            try:
+                if lid and not pn:
+                    r = cur.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?", (lid,)).fetchone()
+                    pn = r[0] if r and r[0] else None
+                if pn and not lid:
+                    r = cur.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn = ?", (pn,)).fetchone()
+                    lid = r[0] if r and r[0] else None
+            except sqlite3.Error:
+                pass
+            # merge the phone row and the LID row (saved names usually sit on the phone row)
+            for key, srv in ((pn, "s.whatsapp.net"), (lid, "lid")):
+                if not key:
+                    continue
+                try:
+                    r = cur.execute("""SELECT full_name, first_name, business_name, push_name
+                                       FROM whatsmeow_contacts WHERE their_jid = ? LIMIT 1""",
+                                    (f"{key}@{srv}",)).fetchone()
+                except sqlite3.Error:
+                    r = None
+                if not r:
+                    continue
+                full, first, biz, push = [(x or "").strip() or None for x in r]
+                info["saved_name"] = info["saved_name"] or full or first
+                info["business_name"] = info["business_name"] or biz
+                info["push_name"] = info["push_name"] or push
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn:
+            conn.close()
+    if pn and pn.isdigit():
+        info["phone_number"] = pn
+        info["wa_link"] = f"https://wa.me/{pn}"
+    info["name"] = info["saved_name"] or info["business_name"] or info["push_name"]
+    _CONTACT_CACHE[jid] = (time.time() + _CONTACT_TTL, dict(info))
+    return info
+
+def _lid_jids_for_phone(query: str) -> List[str]:
+    digits = re.sub(r"\D", "", query or "")
+    if len(digits) < 6:
+        return []
+    conn = None
+    try:
+        conn = _open_address_book()
+        if conn is None:
+            return []
+        rows = conn.execute("SELECT lid FROM whatsmeow_lid_map WHERE pn LIKE ? LIMIT 20", (f"%{digits}%",)).fetchall()
+        return [f"{r[0]}@lid" for r in rows if r[0]]
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+def resolve_name(jid: str, stored_name: Optional[str] = None) -> str:
+    """Best human-readable name: saved contact > business > push name > stored chat name > number."""
+    try:
         if jid and not jid.endswith("@g.us"):
-            name = _address_book_name(jid if '@' in jid else f"{jid}@s.whatsapp.net")
-            if name:
-                return name
+            ci = contact_info(jid)
+            if ci["name"]:
+                return ci["name"]
+            if stored_name and not _is_placeholder(stored_name, jid):
+                return stored_name
+            if ci["phone_number"]:
+                return ci["phone_number"]
+        elif stored_name and not _is_placeholder(stored_name, jid):
+            return stored_name
     except Exception:
         pass
     return stored_name or jid
+
+_INVITE_CACHE: dict = {}
+
+def get_group_invite_link(group_jid: str) -> Optional[str]:
+    """Read (never reset) a group's invite link via the bridge; only works where you are admin.
+    Successes cached 6h, failures 1h. Never raises."""
+    if not group_jid or not group_jid.endswith("@g.us"):
+        return None
+    hit = _INVITE_CACHE.get(group_jid)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    link = None
+    try:
+        r = requests.post(f"{WHATSAPP_API_BASE_URL}/group-invite", json={"group_jid": group_jid}, timeout=8)
+        data = r.json()
+        if data.get("success") and str(data.get("link", "")).startswith("https://chat.whatsapp.com/"):
+            link = data["link"]
+    except Exception:
+        pass
+    _INVITE_CACHE[group_jid] = (time.time() + (6 * 3600 if link else 3600), link)
+    return link
+
+def enrich_chat(chat: "Chat") -> "Chat":
+    if chat.jid.endswith("@g.us"):
+        chat.invite_link = get_group_invite_link(chat.jid)
+    else:
+        ci = contact_info(chat.jid)
+        chat.phone_number, chat.wa_link, chat.saved_name = ci["phone_number"], ci["wa_link"], ci["saved_name"]
+    return chat
+
+def make_contact(jid: str, stored_name: Optional[str] = None) -> Contact:
+    ci = contact_info(jid)
+    return Contact(phone_number=ci["phone_number"], name=resolve_name(jid, stored_name), jid=jid,
+                   wa_link=ci["wa_link"], saved_name=ci["saved_name"],
+                   business_name=ci["business_name"], push_name=ci["push_name"])
 
 def get_sender_name(sender_jid: str) -> str:
     try:
@@ -195,8 +326,15 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     
     try:
-        sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
-        output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        if message.is_from_me:
+            sender_label = "Me"
+        else:
+            sender_jid = message.sender if '@' in (message.sender or '') else f"{message.sender}@s.whatsapp.net"
+            ci = contact_info(sender_jid)
+            sender_label = get_sender_name(sender_jid)
+            if ci["phone_number"]:
+                sender_label += f" (+{ci['phone_number']}, {ci['wa_link']})"
+        output += f"From: {sender_label}: {content_prefix}{message.content}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
     return output
@@ -448,7 +586,7 @@ def list_chats(
         if query:
             clause = "(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?"
             params.extend([f"%{query}%", f"%{query}%"])
-            for ab_jid in _address_book_jids_matching(query):
+            for ab_jid in _address_book_jids_matching(query) + _lid_jids_for_phone(query):
                 clause += " OR chats.jid LIKE ?"
                 params.append(f"{_user_part(ab_jid)}@%")
             where_clauses.append(clause + ")")
@@ -470,14 +608,14 @@ def list_chats(
         
         result = []
         for chat_data in chats:
-            chat = Chat(
+            chat = enrich_chat(Chat(
                 jid=chat_data[0],
                 name=resolve_name(chat_data[0], chat_data[1]),
                 last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
-            )
+            ))
             result.append(chat)
             
         return result
@@ -513,23 +651,24 @@ def search_contacts(query: str) -> List[Contact]:
         
         contacts = cursor.fetchall()
         
-        result = []
-        for contact_data in contacts:
-            contact = Contact(
-                phone_number=contact_data[0].split('@')[0],
-                name=resolve_name(contact_data[0], contact_data[1]),
-                jid=contact_data[0]
-            )
-            result.append(contact)
+        result: List[Contact] = []
+        seen = set()  # dedupe by real phone (an @lid and a phone JID can be the same person)
 
-        # Also include saved contacts you haven't chatted with yet
-        seen = {c.jid for c in result}
-        for ab_jid in _address_book_jids_matching(query):
-            if ab_jid.endswith("@g.us") or ab_jid in seen:
-                continue
-            seen.add(ab_jid)
-            result.append(Contact(phone_number=_user_part(ab_jid), name=resolve_name(ab_jid), jid=ab_jid))
-            
+        def add(jid: str, stored: Optional[str] = None):
+            if not jid or jid.endswith(("@g.us", "@broadcast", "@newsletter")):
+                return
+            c = make_contact(jid, stored)
+            key = c.phone_number or jid
+            if key not in seen:
+                seen.add(key)
+                result.append(c)
+
+        for jid, name in contacts:
+            add(jid, name)
+        # saved contacts you haven't chatted with yet, and LID chats matching a typed number
+        for ab_jid in _address_book_jids_matching(query) + _lid_jids_for_phone(query):
+            add(ab_jid)
+
         return result[:50]
         
     except sqlite3.Error as e:
@@ -571,14 +710,14 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         
         result = []
         for chat_data in chats:
-            chat = Chat(
+            chat = enrich_chat(Chat(
                 jid=chat_data[0],
                 name=resolve_name(chat_data[0], chat_data[1]),
                 last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
-            )
+            ))
             result.append(chat)
             
         return result
@@ -671,14 +810,14 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         if not chat_data:
             return None
             
-        return Chat(
+        return enrich_chat(Chat(
             jid=chat_data[0],
             name=resolve_name(chat_data[0], chat_data[1]),
             last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_is_from_me=chat_data[5]
-        )
+        ))
         
     except sqlite3.Error as e:
         print(f"Database error: {e}")
@@ -714,14 +853,14 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         if not chat_data:
             return None
             
-        return Chat(
+        return enrich_chat(Chat(
             jid=chat_data[0],
             name=resolve_name(chat_data[0], chat_data[1]),
             last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_is_from_me=chat_data[5]
-        )
+        ))
         
     except sqlite3.Error as e:
         print(f"Database error: {e}")
@@ -995,7 +1134,8 @@ def get_group_members(group: str) -> Tuple[bool, dict]:
         jid = m.get("jid", "")
         members.append({
             "jid": jid,
-            "phone_number": _user_part(jid),
+            "phone_number": contact_info(jid)["phone_number"] or _user_part(jid),
+            "wa_link": contact_info(jid)["wa_link"],
             "name": (lambda n: _user_part(jid) if n == jid else n)(resolve_name(jid)),
             "is_admin": bool(m.get("is_admin") or m.get("is_super_admin")),
         })

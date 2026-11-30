@@ -1054,6 +1054,36 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Read a group's existing invite link. reset=false: never revokes or regenerates the link.
+	// WhatsApp only returns it if this account is a group admin.
+	http.HandleFunc("/api/group-invite", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			GroupJID string `json:"group_jid"`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.GroupJID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "group_jid is required"})
+			return
+		}
+		groupJID, err := types.ParseJID(req.GroupJID)
+		if err != nil || groupJID.Server != types.GroupServer {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": "Not a valid group JID (must end in @g.us)"})
+			return
+		}
+		link, err := client.GetGroupInviteLink(context.Background(), groupJID, false)
+		if err != nil || link == "" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("Invite link not available: %v", err)})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "link": link})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)

@@ -1,4 +1,5 @@
 import dataclasses
+import json
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Union
 from mcp.server.fastmcp import FastMCP
@@ -28,6 +29,12 @@ from whatsapp import (
 mcp = FastMCP("whatsapp", host="0.0.0.0", port=8000, stateless_http=True)
 mcp.custom_route("/media/{token}/{filename}", methods=["GET"])(media_share.serve_media)
 
+def _json(obj: Any) -> str:
+    """Serialize the whole result into ONE JSON string, so the MCP client gets a single
+    TextContent block (a raw list is split into one block per item, and many clients
+    only show the first)."""
+    return json.dumps(_plain(obj), ensure_ascii=False, default=str)
+
 def _plain(obj: Any) -> Any:
     """Convert dataclasses/datetimes into plain JSON-safe dicts/lists."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
@@ -44,14 +51,14 @@ def _plain(obj: Any) -> Any:
     return obj
 
 @mcp.tool()
-def search_contacts(query: str) -> Any:
+def search_contacts(query: str) -> str:
     """Search WhatsApp contacts by name or phone number.
     
     Args:
         query: Search term to match against contact names or phone numbers
     """
     contacts = whatsapp_search_contacts(query)
-    return _plain(contacts)
+    return _json(contacts)
 
 @mcp.tool()
 def list_messages(
@@ -101,7 +108,7 @@ def list_chats(
     page: int = 0,
     include_last_message: bool = True,
     sort_by: str = "last_active"
-) -> Any:
+) -> str:
     """Get WhatsApp chats matching specified criteria.
     
     Args:
@@ -118,10 +125,10 @@ def list_chats(
         include_last_message=include_last_message,
         sort_by=sort_by
     )
-    return _plain(chats)
+    return _json(chats)
 
 @mcp.tool()
-def get_chat(chat_jid: str, include_last_message: bool = True) -> Any:
+def get_chat(chat_jid: str, include_last_message: bool = True) -> str:
     """Get WhatsApp chat metadata by JID.
     
     Args:
@@ -129,20 +136,20 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Any:
         include_last_message: Whether to include the last message (default True)
     """
     chat = whatsapp_get_chat(chat_jid, include_last_message)
-    return _plain(chat)
+    return _json(chat)
 
 @mcp.tool()
-def get_direct_chat_by_contact(sender_phone_number: str) -> Any:
+def get_direct_chat_by_contact(sender_phone_number: str) -> str:
     """Get WhatsApp chat metadata by sender phone number.
     
     Args:
         sender_phone_number: The phone number to search for
     """
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
-    return _plain(chat)
+    return _json(chat)
 
 @mcp.tool()
-def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> Any:
+def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> str:
     """Get all WhatsApp chats involving the contact.
     
     Args:
@@ -151,7 +158,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> Any:
         page: Page number for pagination (default 0)
     """
     chats = whatsapp_get_contact_chats(jid, limit, page)
-    return _plain(chats)
+    return _json(chats)
 
 @mcp.tool()
 def get_last_interaction(jid: str) -> str:
@@ -168,7 +175,7 @@ def get_message_context(
     message_id: str,
     before: int = 5,
     after: int = 5
-) -> Any:
+) -> str:
     """Get context around a specific WhatsApp message.
     
     Args:
@@ -177,7 +184,7 @@ def get_message_context(
         after: Number of messages to include after the target message (default 5)
     """
     context = whatsapp_get_message_context(message_id, before, after)
-    return _plain(context)
+    return _json(context)
 
 @mcp.tool()
 def send_message(
